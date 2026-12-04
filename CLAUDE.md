@@ -29,28 +29,32 @@ bash -n i915-sriov-dkms_driver/cmd/main
 当 `app/app/` 下已经放好 kernel artifact、firmware artifact 和 `i915-sriov-dkms-source/` 上游源码目录后，可以复用发布工作流里的打包步骤：
 
 ```bash
-cd app && tar zcvf app.tgz app ui && mv app.tgz ../i915-sriov-dkms_driver/
-tar zcvf appstore.driver.gpu.i915-sriov-dkms-<版本>-<DKMS提交>.tgz i915-sriov-dkms_driver
+(cd app && tar -czf ../i915-sriov-dkms_driver/app.tgz app ui)
+tar -czf unsigned.tgz.fpk i915-sriov-dkms_driver
 ```
 
 检查最终包内容：
 
 ```bash
-tar tzf appstore.driver.gpu.i915-sriov-dkms-<版本>-<DKMS提交>.tgz
+tar -tzf unsigned.tgz.fpk
 ```
 
 ### CI 构建与发布
 
-主入口工作流是 `.github/workflows/test_release.yml`，通过 `workflow_dispatch` 触发。默认仅构建版本号带 `.c数字` 的当前内核；所有不带该后缀的内核均归档到已放弃支持的旧内核矩阵，仅在 `build_old_kernels=true` 时额外构建。工作流还会获取 firmware、暂存上游 DKMS 源码，并组装 `app.tgz` 和最终外层包。`make_release=false` 只上传 artifact，不创建 GitHub Release。`enable_ccache` 默认开启；传 `false` 时会跳过 ccache 的恢复、安装、统计和保存步骤。
+主入口工作流是 `.github/workflows/test_release.yml`，通过 `workflow_dispatch` 触发。默认仅构建版本号带 `.c数字` 的当前内核；所有不带该后缀的内核均归档到已放弃支持的旧内核矩阵，仅在 `build_old_kernels=true` 时额外构建。工作流还会获取 firmware、暂存上游 DKMS 源码，并组装 `app.tgz` 和最终外层包。`enable_ccache` 默认开启；传 `false` 时会跳过 ccache 的恢复、安装、统计和保存步骤。
+
+每次构建都会上传未签名的 `.tgz.fpk` 调试包。开启 `sign_package` 会额外生成并上传 `.fnos.fpk` 和 `.fnos.fpk.sha256`。`make_release` 决定是否把本次产物附到 GitHub 预发布。发布到飞牛应用中心时，使用开发者证书签名的 `.fnos.fpk`。
+
+在仓库的 GitHub Actions Secrets 中设置 `FPK_SIGNING_KEY` 和 `FPK_SIGNING_CERT`，分别填入申请开发者证书时配套的 RSA 私钥 PEM 和飞牛签发的证书 PEM，保留首尾行及换行。证书链可接在开发者证书之后。签名步骤将凭据放在 Runner 的临时目录并在结束后清理。证书申请与提交要求见[飞牛应用签名文档](https://developer.fnnas.com/docs/quick-started/app-signing/)。
 
 ```bash
-gh workflow run test_release.yml -f make_release=false
+gh workflow run test_release.yml -f make_release=false -f sign_package=true
 ```
 
-需要发布预发布版本时才使用：
+发布 GitHub 预发布时设置 `make_release=true`。例如同时附上签名包：
 
 ```bash
-gh workflow run test_release.yml -f make_release=true
+gh workflow run test_release.yml -f make_release=true -f sign_package=true
 ```
 
 注意：触发 GitHub Actions 或创建 Release 会影响远端仓库状态；除非用户明确要求，否则不要代替用户执行这些命令。
@@ -76,7 +80,9 @@ gh workflow run test_release.yml -f make_release=true
 2. 用 `sed` 替换 `i915-sriov-dkms_driver/manifest` 中的 `this_pack_manifest_version` 占位符，以及 `i18n/zh`、`i18n/en` 应用说明中的 `target_dkms_version` 占位符，然后将替换后的语言资源复制到 `app/app/i18n/`。DKMS 版本统一取自工作流 `env`；`manifest` 保留国际化引用，不展示单个 `target_commit_sha`，因为一次打包会包含多个来源提交。
 3. 在 `app/` 下生成内部 `app.tgz`，内容为运行时的 `app/` 和 `ui/`。
 4. 把 `app.tgz` 移到 `i915-sriov-dkms_driver/`。
-5. 将整个 `i915-sriov-dkms_driver/` 打成最终 `.tgz.fpk` 应用商店包。
+5. 将整个 `i915-sriov-dkms_driver/` 打成未签名的 `.tgz.fpk` 调试包。
+6. 启用签名时，`scripts/sign_fpk.py` 以 `i915-sriov-dkms_driver/` 的内容作为 FPK 根目录，写入 `META-INF/` 签名元数据并重新读取成品，核对开发者证书、签名和每个文件的 SHA-256。
+7. 启用发布时，发布任务下载未签名包。若本次构建启用了签名，发布任务还会下载签名包和校验文件，复核整包校验和后将这些产物附到预发布。
 
 ## 运行时安装架构
 

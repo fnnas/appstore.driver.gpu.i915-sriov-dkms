@@ -9,6 +9,7 @@ This repository packages `appstore.driver.gpu.i915-sriov-dkms` for the fnOS app 
 - `.github/workflows/test_release.yml`: release orchestration, package/upstream versions, kernel matrix, artifact assembly, and optional GitHub Release.
 - `.github/workflows/kernel-build.yml`: reusable DKMS build workflow. Artifact names and payload directories are derived from `kernel_name`.
 - `.github/workflows/get_firmware.yml`: restores or fetches the pinned `linux-firmware/i915` tree and uploads it as an artifact.
+- `scripts/sign_fpk.py`: builds a signed fnOS FPK from the staged package directory and verifies the serialized package before making it available.
 - `i915-sriov-dkms_driver/cmd/main`: runtime kernel detection, payload selection, module/firmware installation, and diagnostics.
 - `i915-sriov-dkms_driver/cmd/build_module_chroot`: optional on-device fallback build.
 - `i915-sriov-dkms_driver/cmd/i18n.sh`: shared runtime message loader, including inside the chroot.
@@ -46,7 +47,7 @@ Official references: [Manifest](https://developer.fnnas.com/docs/core-concepts/m
 
 ## Validation
 
-There is no unit-test suite. After changing command scripts, run:
+After changing command scripts, run:
 
 ```bash
 for script in i915-sriov-dkms_driver/cmd/*; do
@@ -59,14 +60,16 @@ For workflow changes, run `actionlint` on the modified workflow. Always run `git
 When CI artifacts already exist under `app/app/`, a local package structure check can reuse:
 
 ```bash
-cd app && tar zcvf app.tgz app ui && mv app.tgz ../i915-sriov-dkms_driver/
-tar zcvf appstore.driver.gpu.i915-sriov-dkms-<version>-<commit>.tgz i915-sriov-dkms_driver
-tar tzf appstore.driver.gpu.i915-sriov-dkms-<version>-<commit>.tgz
+(cd app && tar -czf ../i915-sriov-dkms_driver/app.tgz app ui)
+tar -czf unsigned.tgz.fpk i915-sriov-dkms_driver
+tar -tzf unsigned.tgz.fpk
 ```
 
 ## Remote Actions
 
-Do not trigger GitHub Actions or create/upload a Release unless explicitly requested. `make_release=false` builds and uploads an artifact; `make_release=true` also creates a prerelease.
+Do not trigger GitHub Actions or create/upload a Release unless explicitly requested. Every successful build uploads an unsigned `.tgz.fpk` debug artifact. `sign_package=true` also uploads a verified `.fnos.fpk` and its `.sha256` file. `make_release=true` creates a GitHub prerelease with the unsigned package and any signed assets selected for the build.
+
+Configure `FPK_SIGNING_KEY` and `FPK_SIGNING_CERT` as GitHub Actions secrets. Store the matching RSA private key and developer certificate as PEM, preserving line breaks. Put the developer certificate first if including a CA chain. Keep the private key outside the staged package. The signing step loads the secrets into a temporary runner directory and removes the files on exit. The developer center checks certificate trust, revocation, and app ownership during submission. See [fnOS app signing](https://developer.fnnas.com/docs/quick-started/app-signing/).
 
 Follow the existing commit style, such as `feat(driver): add support for <kernel>` or `ci(release): <change>`.
 

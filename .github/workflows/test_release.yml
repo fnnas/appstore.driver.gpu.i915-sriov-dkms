@@ -15,6 +15,10 @@ on:
         required: true
         type: boolean
         default: false
+      sign_package:
+        description: '是否生成飞牛签名包？ / Build a signed fnOS FPK?'
+        type: boolean
+        default: false
       enable_ccache:
         description: '是否启用 ccache 编译缓存？ / Enable ccache?'
         required: true
@@ -280,9 +284,24 @@ jobs:
       - build_old_kernels
       - build_kernel
     runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    outputs:
+      unsigned_package: ${{ steps.package.outputs.stem }}.tgz.fpk
+      signed_package: ${{ steps.package.outputs.stem }}.fnos.fpk
     steps:
       - name: Check out repository code
         uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Set package filename
+        id: package
+        env:
+          PACKAGE_VERSION: ${{ env.this_pack_manifest_version }}
+          DRIVER_COMMIT: ${{ env.target_commit_sha }}
+        run: |
+          printf 'stem=appstore.driver.gpu.i915-sriov-dkms-%s-%s\n' \
+            "$PACKAGE_VERSION" "$DRIVER_COMMIT" >> "$GITHUB_OUTPUT"
       - name: restore firmware
         uses: actions/download-artifact@v7
         with:
@@ -328,54 +347,179 @@ jobs:
           cd app/
           tar zcvf app.tgz app ui
           mv app.tgz ../i915-sriov-dkms_driver/
-      - name: Pack application
-        run: |
-          tar zcvf appstore.driver.gpu.i915-sriov-dkms-${{ env.this_pack_manifest_version }}-${{ env.target_commit_sha }}.tgz i915-sriov-dkms_driver
-      - name: Rename package extension
-        run: |
-          mv appstore.driver.gpu.i915-sriov-dkms-${{ env.this_pack_manifest_version }}-${{ env.target_commit_sha }}.tgz appstore.driver.gpu.i915-sriov-dkms-${{ env.this_pack_manifest_version }}-${{ env.target_commit_sha }}.tgz.fpk
-      - name: Upload application package
+      - name: Pack unsigned FPK
+        env:
+          PACKAGE_STEM: ${{ steps.package.outputs.stem }}
+        run: tar -czf "$PACKAGE_STEM.tgz.fpk" i915-sriov-dkms_driver
+      - name: Upload unsigned FPK
         uses: actions/upload-artifact@v6
         with:
-          name: appstore.driver.gpu.i915-sriov-dkms-${{ env.this_pack_manifest_version }}-${{ env.target_commit_sha }}.tgz.fpk
-          path: appstore.driver.gpu.i915-sriov-dkms-${{ env.this_pack_manifest_version }}-${{ env.target_commit_sha }}.tgz.fpk
-      - name: Create GitHub Release
-        if: ${{ inputs.make_release }}
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          name: ${{ steps.package.outputs.stem }}.tgz.fpk
+          path: ${{ steps.package.outputs.stem }}.tgz.fpk
+          if-no-files-found: error
+
+      - name: Install FPK signing dependency
+        if: ${{ inputs.sign_package }}
         run: |
+          python3 -m venv "$RUNNER_TEMP/fpk-venv"
+          "$RUNNER_TEMP/fpk-venv/bin/python" -m pip install 'cryptography>=42'
+
+      - name: Sign and verify fnOS FPK
+        if: ${{ inputs.sign_package }}
+        shell: bash
+        env:
+          FPK_SIGNING_KEY_PEM: ${{ secrets.FPK_SIGNING_KEY }}
+          FPK_SIGNING_CERT_PEM: ${{ secrets.FPK_SIGNING_CERT }}
+          PACKAGE_STEM: ${{ steps.package.outputs.stem }}
+        run: |
+          set +x
+          if [[ -z "$FPK_SIGNING_KEY_PEM" || -z "$FPK_SIGNING_CERT_PEM" ]]; then
+            echo "::error::Configure FPK_SIGNING_KEY and FPK_SIGNING_CERT in GitHub Actions secrets."
+            exit 1
+          fi
+          signed_fpk="$PACKAGE_STEM.fnos.fpk"
+          (
+            umask 077
+            signing_dir=$(mktemp -d "$RUNNER_TEMP/fpk-signing.XXXXXX")
+            trap 'rm -f -- "$signing_dir/developer.key" "$signing_dir/developer.crt"; rmdir -- "$signing_dir"' EXIT
+            printf '%s\n' "$FPK_SIGNING_KEY_PEM" > "$signing_dir/developer.key"
+            printf '%s\n' "$FPK_SIGNING_CERT_PEM" > "$signing_dir/developer.crt"
+            unset FPK_SIGNING_KEY_PEM FPK_SIGNING_CERT_PEM
+            "$RUNNER_TEMP/fpk-venv/bin/python" -B scripts/sign_fpk.py \
+              i915-sriov-dkms_driver "$signed_fpk" \
+              --key "$signing_dir/developer.key" --cert "$signing_dir/developer.crt"
+          )
+          unset FPK_SIGNING_KEY_PEM FPK_SIGNING_CERT_PEM
+          sha256sum "$signed_fpk" > "$signed_fpk.sha256"
+          sha256sum --check --strict "$signed_fpk.sha256"
+
+      - name: Upload signed fnOS FPK
+        if: ${{ inputs.sign_package }}
+        uses: actions/upload-artifact@v6
+        with:
+          name: ${{ steps.package.outputs.stem }}.fnos.fpk
+          path: |
+            ${{ steps.package.outputs.stem }}.fnos.fpk
+            ${{ steps.package.outputs.stem }}.fnos.fpk.sha256
+          if-no-files-found: error
+
+  release:
+    # The optional old-kernel job may be skipped even when packaging succeeds.
+    if: ${{ !cancelled() && inputs.make_release && needs.pack_app_tgz.result == 'success' }}
+    needs: pack_app_tgz
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Check out release commit and tags
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Download unsigned FPK
+        uses: actions/download-artifact@v7
+        with:
+          name: ${{ needs.pack_app_tgz.outputs.unsigned_package }}
+          path: dist
+      - name: Download signed fnOS FPK
+        if: ${{ inputs.sign_package }}
+        uses: actions/download-artifact@v7
+        with:
+          name: ${{ needs.pack_app_tgz.outputs.signed_package }}
+          path: dist
+      - name: Create GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PACKAGE_VERSION: ${{ env.this_pack_manifest_version }}
+          DRIVER_COMMIT: ${{ env.target_commit_sha }}
+          UNSIGNED_FPK: ${{ needs.pack_app_tgz.outputs.unsigned_package }}
+          SIGNED_FPK: ${{ needs.pack_app_tgz.outputs.signed_package }}
+          SIGN_PACKAGE: ${{ inputs.sign_package }}
+        run: |
+          tag_ref="refs/tags/$PACKAGE_VERSION"
+          if git show-ref --verify --quiet "$tag_ref" && [[ "$(git rev-parse "$tag_ref^{commit}")" != "$GITHUB_SHA" ]]; then
+            echo "::error::Release tag $PACKAGE_VERSION points to a different commit."
+            exit 1
+          fi
+
+          release_tags=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+            --jq '.[] | select(.draft == false and .published_at != null) | [.published_at, .tag_name] | @tsv' |
+            sort -r | cut -f2)
+          commit_range="$GITHUB_SHA"
+          previous_release_tag=
+          while IFS= read -r tag; do
+            [[ -n "$tag" && "$tag" != "$PACKAGE_VERSION" ]] || continue
+            base=$(git rev-parse --verify --quiet "refs/tags/$tag^{commit}") || continue
+            if git merge-base --is-ancestor "$base" "$GITHUB_SHA"; then
+              previous_release_tag="$tag"
+              commit_range="$base..$GITHUB_SHA"
+              break
+            fi
+          done <<< "$release_tags"
+
+          notes_file="$RUNNER_TEMP/i915-release-notes.md"
           {
             echo "## 构建选项 / Build options"
             echo
             echo "- make_release: ${{ inputs.make_release }}"
+            echo "- sign_package: ${{ inputs.sign_package }}"
             echo "- enable_ccache: ${{ inputs.enable_ccache }}"
             echo "- build_old_kernels (旧内核，已放弃支持 / unsupported old kernels): ${{ inputs.build_old_kernels }}"
             echo
-            echo "## 最新提交 / Latest commit"
+            echo "## 变更记录 / Changes"
             echo
-            git log -1 --pretty=%B
-          } > release_notes.md
-          gh release create "${{ env.this_pack_manifest_version }}" \
-            --title "i915-sriov-dkms-${{ env.this_pack_manifest_version }}-${{ env.target_commit_sha }}" \
+            if [[ -n "$previous_release_tag" ]]; then
+              printf "自 \`%s\` 以来的提交 / Commits since \`%s\`\n\n" "$previous_release_tag" "$previous_release_tag"
+            fi
+            if [[ -z "$(git rev-list -n 1 "$commit_range")" ]]; then
+              echo "无新增提交 / No new commits"
+            else
+              git log --reverse --topo-order --format='### %s%n%+b' "$commit_range" |
+                awk '
+                  function heading(line) { return line ~ /^#{1,6}[[:blank:]]/ }
+                  function list_item(line) { return line ~ /^([-+*]|[0-9]+[.)])[[:blank:]]+/ }
+                  {
+                    if (fence == "" && previous ~ /[^[:blank:]]/ && $0 ~ /[^[:blank:]]/) {
+                      # Separate legacy commit file labels from their bullets.
+                      if (heading(previous) || heading($0) ||
+                          (list_item($0) && !list_item(previous) && previous !~ /^[[:blank:]]/)) {
+                        print ""
+                      }
+                    }
+                    if (match($0, /^ {0,3}(```+|~~~+)/)) {
+                      marker = substr($0, 1, RLENGTH)
+                      tail = substr($0, RLENGTH + 1)
+                      sub(/^ +/, "", marker)
+                      if (fence == "") {
+                        fence = marker
+                      } else if (index(marker, fence) == 1 && tail ~ /^[[:blank:]]*$/) {
+                        fence = ""
+                      }
+                    }
+                    print
+                    previous = $0
+                  }
+                '
+            fi
+          } > "$notes_file"
+
+          cd dist
+          test -s "$UNSIGNED_FPK"
+          assets=("$UNSIGNED_FPK")
+          if [[ "$SIGN_PACKAGE" == true ]]; then
+            test -s "$SIGNED_FPK"
+            sha256sum --check --strict "$SIGNED_FPK.sha256"
+            assets+=("$SIGNED_FPK" "$SIGNED_FPK.sha256")
+          fi
+          {
+            printf '\n## SHA-256\n\n```text\n'
+            sha256sum -- "${assets[@]}"
+            printf '```\n'
+          } >> "$notes_file"
+          gh release create "$PACKAGE_VERSION" "${assets[@]}" \
+            --target "$GITHUB_SHA" \
+            --title "i915-sriov-dkms-$PACKAGE_VERSION-$DRIVER_COMMIT" \
             --prerelease \
-            --notes-file release_notes.md
-
-      - name: Upload Release Assets
-        if: ${{ inputs.make_release }}
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          echo "Uploading release assets..."
-
-          echo "Uploading appstore.driver.gpu.i915-sriov-dkms-${{ env.this_pack_manifest_version }}-${{ env.target_commit_sha }}.tgz.fpk"
-          gh release upload "${{ env.this_pack_manifest_version }}" "appstore.driver.gpu.i915-sriov-dkms-${{ env.this_pack_manifest_version }}-${{ env.target_commit_sha }}.tgz.fpk" || echo "Failed to upload appstore.driver.gpu.i915-sriov-dkms-${{ env.this_pack_manifest_version }}-${{ env.target_commit_sha }}.tgz.fpk"
-
-          echo "Upload completed!"
-
-      - name: Verify Uploaded Assets
-        if: ${{ inputs.make_release }}
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          echo "Uploaded assets:"
-          gh release view "${{ env.this_pack_manifest_version }}" --json assets -q '.assets[].name'
+            --notes-file "$notes_file"
